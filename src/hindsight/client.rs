@@ -12,24 +12,29 @@
 //! - Outbound text fields and diagnostic error excerpts are redacted via [`MemoryRedactor`]
 //!   (`oms-redaction-kernel`) prior to egress or error surfacing.
 
+mod transport;
 mod types;
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use oms_contracts::{HttpBrokerRequest, RedirectPolicy};
-use oms_sdk::{EpochProvider, HttpCredentialBroker, SdkError, StaticEpochProvider};
+use oms_sdk::{EpochProvider, HttpCredentialBroker, StaticEpochProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
-pub use self::types::{
-    BankProfileResponse, CreateBankOptions, CreateMentalModelOptions, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RECALL_TIMEOUT_MS, DEFAULT_REFLECT_TIMEOUT_MS,
-    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RETAIN_TIMEOUT_MS, HindsightClientConfig,
-    HindsightTimeouts, MAX_MENTAL_MODEL_PAGES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, MemoryItemInput,
-    MentalModelDetail, MentalModelHistoryEntry, MentalModelListResponse, MentalModelMode,
-    MentalModelSummary, MentalModelTrigger, OperationResponse, RecallBudget, RecallOptions,
-    RecallResponse, RecallResult, ReflectOptions, ReflectResponse, RetainBatchOptions,
-    RetainResponse, UpdateMode,
+use self::transport::PinnedTransport;
+pub use self::{
+    transport::PinnedHttpStreamBroker,
+    types::{
+        BankProfileResponse, CreateBankOptions, CreateMentalModelOptions,
+        DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RECALL_TIMEOUT_MS,
+        DEFAULT_REFLECT_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RETAIN_TIMEOUT_MS,
+        HindsightClientConfig, HindsightTimeouts, MAX_MENTAL_MODEL_PAGES, MAX_TIMEOUT_MS,
+        MIN_TIMEOUT_MS, MemoryItemInput, MentalModelDetail, MentalModelHistoryEntry,
+        MentalModelListResponse, MentalModelMode, MentalModelSummary, MentalModelTrigger,
+        OperationResponse, RecallBudget, RecallOptions, RecallResponse, RecallResult,
+        ReflectOptions, ReflectResponse, RetainBatchOptions, RetainResponse, UpdateMode,
+    },
 };
 use crate::{
     error::MemoryExtError,
@@ -61,7 +66,7 @@ struct PinnedRequestSpec<'req> {
 pub struct HindsightClient {
     config: HindsightClientConfig,
     base_url: Url,
-    broker: Arc<dyn HttpCredentialBroker>,
+    transport: PinnedTransport,
     ssrf_guard: SsrfGuard,
     epochs: Arc<dyn EpochProvider>,
     redactor: MemoryRedactor,
@@ -112,8 +117,74 @@ impl HindsightClient {
     /// Construct a validated [`HindsightClient`] with explicit SSRF guard, epoch provider, and
     /// pre-egress [`MemoryRedactor`].
     pub fn with_guard(
-        mut config: HindsightClientConfig,
+        config: HindsightClientConfig,
         broker: Arc<dyn HttpCredentialBroker>,
+        ssrf_guard: SsrfGuard,
+        epochs: Arc<dyn EpochProvider>,
+        redactor: MemoryRedactor,
+    ) -> Result<Self, MemoryExtError> {
+        Self::build_with_transport(
+            config,
+            PinnedTransport::Buffered(broker),
+            ssrf_guard,
+            epochs,
+            redactor,
+        )
+    }
+
+    /// Construct a validated [`HindsightClient`] backed by a streaming DNS-pinned broker that
+    /// enforces `max_response_bytes` while reading chunks BEFORE buffering upstream bodies.
+    pub fn new_streaming(
+        config: HindsightClientConfig,
+        broker: Arc<dyn PinnedHttpStreamBroker>,
+    ) -> Result<Self, MemoryExtError> {
+        let guard = SsrfGuard::new(config.ssrf_policy);
+        Self::with_streaming_guard(
+            config,
+            broker,
+            guard,
+            Arc::new(StaticEpochProvider::default()),
+            MemoryRedactor::default(),
+        )
+    }
+
+    /// Construct a validated streaming [`HindsightClient`] with an explicit [`DnsResolver`].
+    pub fn with_streaming_dns_resolver(
+        config: HindsightClientConfig,
+        broker: Arc<dyn PinnedHttpStreamBroker>,
+        resolver: Arc<dyn DnsResolver>,
+    ) -> Result<Self, MemoryExtError> {
+        let guard = SsrfGuard::with_resolver(config.ssrf_policy, resolver);
+        Self::with_streaming_guard(
+            config,
+            broker,
+            guard,
+            Arc::new(StaticEpochProvider::default()),
+            MemoryRedactor::default(),
+        )
+    }
+
+    /// Construct a validated streaming [`HindsightClient`] with explicit SSRF guard, epoch
+    /// provider, and pre-egress [`MemoryRedactor`].
+    pub fn with_streaming_guard(
+        config: HindsightClientConfig,
+        broker: Arc<dyn PinnedHttpStreamBroker>,
+        ssrf_guard: SsrfGuard,
+        epochs: Arc<dyn EpochProvider>,
+        redactor: MemoryRedactor,
+    ) -> Result<Self, MemoryExtError> {
+        Self::build_with_transport(
+            config,
+            PinnedTransport::Streaming(broker),
+            ssrf_guard,
+            epochs,
+            redactor,
+        )
+    }
+
+    fn build_with_transport(
+        mut config: HindsightClientConfig,
+        transport: PinnedTransport,
         ssrf_guard: SsrfGuard,
         epochs: Arc<dyn EpochProvider>,
         redactor: MemoryRedactor,
@@ -144,7 +215,7 @@ impl HindsightClient {
         Ok(Self {
             config,
             base_url: parsed,
-            broker,
+            transport,
             ssrf_guard,
             epochs,
             redactor,
@@ -675,26 +746,18 @@ impl HindsightClient {
         };
 
         let response = self
-            .broker
-            .execute_http_pinned(broker_request, &validated.pinned_addrs)
-            .await
-            .map_err(|sdk_err| match sdk_err {
-                SdkError::CapabilityDenied(reason) => {
-                    MemoryExtError::PinningDenied(self.redactor.redact_and_sanitize(&reason).0)
-                }
-                SdkError::TimedOut(reason) => {
-                    MemoryExtError::TimedOut(self.redactor.redact_and_sanitize(&reason).0)
-                }
-                other => MemoryExtError::Sdk(other),
-            })?;
+            .transport
+            .execute_pinned(
+                broker_request,
+                &validated.pinned_addrs,
+                self.config.max_response_bytes,
+                spec.timeout_ms,
+                spec.operation,
+                &self.redactor,
+            )
+            .await?;
 
-        if response.redirect_count > 0 || (300..=399).contains(&response.status) {
-            return Err(MemoryExtError::RedirectDenied(format!(
-                "Hindsight `{}` received forbidden redirect (status {}, hops {})",
-                spec.operation, response.status, response.redirect_count
-            )));
-        }
-
+        // Retain post-hoc byte-ceiling check as defense in depth after transport execution.
         if response.body.len() > self.config.max_response_bytes {
             return Err(MemoryExtError::CapacityExceeded(format!(
                 "Hindsight response for `{}` ({} bytes) exceeds max {} bytes",

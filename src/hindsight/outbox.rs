@@ -11,8 +11,12 @@
 //!   memories are never batched with project-tagged memories.
 //! - Payload rejections (`400`, `413`, `422`) isolate and quarantine only the offending event;
 //!   transient errors stop draining and preserve remaining events for retry.
-//! - Hard scope erasure returns every tracked remote `(bank_id, document_id)` pair and wipes
-//!   all pending, acknowledged, sequence, and quarantine files for that scope.
+//! - Hard scope erasure returns every tracked remote `(bank_id, document_id)` pair from an
+//!   append-only sharded remote-document erasure manifest (never evicted when the bounded
+//!   idempotency dedup cache rolls over) and wipes local outbox plaintext while preserving
+//!   unconfirmed erasure provenance until remote deletion succeeds.
+
+mod erasure_manifest;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +28,11 @@ use oms_platform_fs_safe::EntryKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use self::erasure_manifest::{
+    ERASURE_MANIFEST_SHARD_ENTRIES, MAX_ERASURE_MANIFEST_ENTRIES_PER_SCOPE,
+    MAX_ERASURE_MANIFEST_SHARDS,
+};
+pub(crate) use self::erasure_manifest::{ErasureManifestLimits, RemoteErasureManifest};
 use crate::{
     error::MemoryExtError,
     hindsight::{
@@ -214,6 +223,7 @@ pub struct HindsightOutbox<'store> {
     store: &'store ConfinedMemoryStore,
     config: OutboxConfig,
     redactor: MemoryRedactor,
+    erasure_limits: ErasureManifestLimits,
 }
 
 impl<'store> HindsightOutbox<'store> {
@@ -227,7 +237,19 @@ impl<'store> HindsightOutbox<'store> {
             store,
             config: config.normalized(),
             redactor,
+            erasure_limits: ErasureManifestLimits::default(),
         }
+    }
+
+    /// Override the sharded remote-document erasure manifest limits (clamped strictly to
+    /// `1..=ERASURE_MANIFEST_SHARD_ENTRIES` and `1..=MAX_ERASURE_MANIFEST_SHARDS`).
+    pub fn with_erasure_manifest_limits(mut self, shard_entries: usize, max_shards: usize) -> Self {
+        self.erasure_limits = ErasureManifestLimits::normalized(shard_entries, max_shards);
+        self
+    }
+
+    pub(crate) const fn erasure_manifest(&self) -> RemoteErasureManifest<'store> {
+        RemoteErasureManifest::with_limits(self.store, self.erasure_limits)
     }
 
     /// Derive the deterministic `oms-retain-<32 hex>` event ID for `idempotency_key`.
@@ -289,6 +311,10 @@ impl<'store> HindsightOutbox<'store> {
                 self.config.max_events_per_scope
             )));
         }
+        // Fail closed BEFORE accepting an event whose remote document could not fit in the
+        // non-evicting remote-document erasure manifest once delivered.
+        self.erasure_manifest()
+            .ensure_entry_capacity(scope, pending_count.saturating_add(1))?;
 
         let sequence = self.reserve_next_sequence(scope)?;
         let (clean_content, _) = self.redactor.redact_and_sanitize(&input.content);
@@ -378,8 +404,24 @@ impl<'store> HindsightOutbox<'store> {
             .any(|entry| entry.idempotency_key == idempotency_key || entry.event_id == event_id))
     }
 
-    /// Return all tracked remote documents (acknowledged + pending) for `scope`.
+    /// Return all tracked remote documents (durable erasure manifest + acknowledged + pending)
+    /// for `scope`.
     pub fn tracked_remote_documents(
+        &self,
+        scope: &ExecutionContextScope,
+    ) -> Result<Vec<TrackedRemoteDocument>, MemoryExtError> {
+        let mut docs: BTreeSet<TrackedRemoteDocument> = self
+            .erasure_manifest()
+            .list_all_documents(scope)?
+            .into_iter()
+            .collect();
+        docs.extend(self.local_outbox_remote_documents(scope)?);
+        Ok(docs.into_iter().collect())
+    }
+
+    /// Return remote documents referenced strictly inside local outbox files (`acknowledged.json`
+    /// and pending `events/*.json`) without re-scanning `erasure_manifests/`.
+    pub(crate) fn local_outbox_remote_documents(
         &self,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<TrackedRemoteDocument>, MemoryExtError> {
@@ -488,8 +530,11 @@ impl<'store> HindsightOutbox<'store> {
         Ok(report)
     }
 
-    /// Hard-erase all local outbox state for `scope`, returning every tracked remote document
-    /// so the caller can also delete them upstream.
+    /// Hard-erase all local outbox state (`scopes/<scope>/outbox`) for `scope`, returning every
+    /// tracked remote document so the caller can also delete them upstream.
+    ///
+    /// Durable remote-document erasure provenance in `erasure_manifests/<scope>/` is preserved
+    /// untouched until remote deletion is explicitly confirmed.
     pub fn erase_scope(
         &self,
         scope: &ExecutionContextScope,
@@ -515,6 +560,18 @@ impl<'store> HindsightOutbox<'store> {
         if chunk.is_empty() {
             return Ok(true);
         }
+
+        let planned_docs: Vec<TrackedRemoteDocument> = chunk
+            .iter()
+            .map(|(_, event)| TrackedRemoteDocument {
+                bank_id: bank_id.to_owned(),
+                document_id: event.document_id.clone(),
+            })
+            .collect();
+        // Fail closed BEFORE transmitting any HTTP retain request if the non-evicting erasure
+        // manifest cannot durably record every document in this chunk.
+        self.erasure_manifest()
+            .ensure_capacity_for_docs(scope, &planned_docs)?;
 
         let wire_items: Vec<MemoryItemInput> = chunk
             .iter()
@@ -594,6 +651,21 @@ impl<'store> HindsightOutbox<'store> {
         chunk: &[(String, OutboxEvent)],
         now_unix_ms: u64,
     ) -> Result<(), MemoryExtError> {
+        // 1. Durably append every delivered `(bank_id, document_id)` to the non-evicting sharded
+        //    remote-document erasure manifest FIRST before trimming the bounded dedup cache or
+        //    removing pending event files.
+        let delivered_docs: Vec<TrackedRemoteDocument> = chunk
+            .iter()
+            .map(|(_, event)| TrackedRemoteDocument {
+                bank_id: bank_id.to_owned(),
+                document_id: event.document_id.clone(),
+            })
+            .collect();
+        self.erasure_manifest()
+            .append_documents(scope, &delivered_docs)?;
+
+        // 2. Update the bounded recent-idempotency deduplication cache (evicting only old dedup
+        //    keys, NEVER evicting remote erasure provenance).
         let mut index = self.load_acknowledged_index(scope)?;
         for (_, event) in chunk {
             let exists = index
@@ -617,7 +689,7 @@ impl<'store> HindsightOutbox<'store> {
                 .saturating_sub(MAX_ACKNOWLEDGED_RECORDS_PER_SCOPE);
             index.entries.drain(0..excess);
         }
-        self.save_acknowledged_index(scope, &index)?;
+        self.save_acknowledged_index(scope, &mut index)?;
 
         for (rel, _) in chunk {
             let _removed = self.store.remove_file(rel)?;
@@ -705,12 +777,26 @@ impl<'store> HindsightOutbox<'store> {
     fn save_acknowledged_index(
         &self,
         scope: &ExecutionContextScope,
-        index: &AcknowledgedIndex,
+        index: &mut AcknowledgedIndex,
     ) -> Result<(), MemoryExtError> {
-        let encoded = serde_json::to_vec(index)
-            .map_err(|err| MemoryExtError::Serialization(err.to_string()))?;
-        self.store
-            .write_private_atomic(&outbox_acknowledged_path(scope), &encoded)
+        loop {
+            let encoded = serde_json::to_vec(index)
+                .map_err(|err| MemoryExtError::Serialization(err.to_string()))?;
+            if encoded.len() <= MAX_ACKNOWLEDGED_FILE_BYTES {
+                return self
+                    .store
+                    .write_private_atomic(&outbox_acknowledged_path(scope), &encoded);
+            }
+            if index.entries.is_empty() {
+                return Err(MemoryExtError::CapacityExceeded(format!(
+                    "acknowledged index exceeds max {MAX_ACKNOWLEDGED_FILE_BYTES} bytes"
+                )));
+            }
+            // Safe to trim oldest dedup cache entries because remote erasure provenance is
+            // persisted independently in the non-evicting sharded erasure manifest.
+            let drop_count = (index.entries.len() / 4).max(1);
+            index.entries.drain(0..drop_count);
+        }
     }
 }
 

@@ -2,13 +2,14 @@
 //! project decision memory backends for OMS (`oms_sdk::MemorySystem`).
 //!
 //! # Features
-//! - `hindsight`: Remote Hindsight memory system ([`hindsight::HindsightMemorySystem`]),
-//!   strictly DNS-pinned HTTP client ([`hindsight::HindsightClient`]), [`hindsight::BankScope`],
-//!   curated [`hindsight::MentalModelManager`] / [`hindsight::MentalModelSeed`], durable
-//!   idempotent outbox, and hard `delete_scope` erasure.
+//! - `hindsight`: Remote Hindsight memory system (`hindsight::HindsightMemorySystem`),
+//!   strictly DNS-pinned HTTP client (`hindsight::HindsightClient`), `hindsight::BankScope`,
+//!   curated `hindsight::MentalModelManager` / `hindsight::MentalModelSeed`, durable
+//!   idempotent outbox with append-only remote-document erasure manifest, and hard
+//!   `delete_scope` erasure.
 //! - `sharpshooter`: Local friction-gated project decision memory system
-//!   ([`sharpshooter::SharpshooterMemorySystem`]), [`sharpshooter::FrictionExtractorPort`],
-//!   confined atomic [`sharpshooter::DecisionDeltaQueue`], [`sharpshooter::DecisionConsolidator`],
+//!   (`sharpshooter::SharpshooterMemorySystem`), `sharpshooter::FrictionExtractorPort`,
+//!   confined atomic `sharpshooter::DecisionDeltaQueue`, `sharpshooter::DecisionConsolidator`,
 //!   and hard `delete_scope` erasure.
 //!
 //! # Security Invariants

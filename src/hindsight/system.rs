@@ -9,6 +9,8 @@
 //! - Uses strictly DNS-pinned [`HindsightClient`] (`execute_http_pinned` + `RedirectPolicy::DenyAll`).
 //! - Enforces idempotent outbox retention and hard `delete_scope` erasure (local + remote).
 
+mod erasure;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -22,7 +24,6 @@ use oms_contracts::{
     PromptRegion, RetentionRecord, SessionId, TrustClass,
 };
 use oms_sdk::{Clock, ContributionResolver, MemorySystem, SdkError, SystemClock};
-use serde::{Deserialize, Serialize};
 
 use crate::{
     error::MemoryExtError,
@@ -36,13 +37,13 @@ use crate::{
         },
         mental_models::{MENTAL_MODEL_RENDER_BUDGET_CHARS_DEFAULT, MentalModelManager, SeedReport},
         outbox::{
-            DrainReport, EnqueueOutcome, HindsightOutbox, OutboxConfig, OutboxEnqueueInput,
-            TrackedRemoteDocument,
+            DrainReport, EnqueueOutcome, ErasureManifestLimits, HindsightOutbox, OutboxConfig,
+            OutboxEnqueueInput, TrackedRemoteDocument,
         },
     },
     placement::{
-        build_static_module_identity, sanitize_memory_placement, scope_dir_key, scope_key,
-        truncate_chars, truncate_utf8_bytes,
+        build_static_module_identity, sanitize_memory_placement, scope_key, truncate_chars,
+        truncate_utf8_bytes,
     },
     redaction::MemoryRedactor,
     storage::ConfinedMemoryStore,
@@ -56,31 +57,6 @@ const MAX_ENSURED_BANKS_CACHE: usize = 512;
 
 /// Hard upper bound on cached mental-model blocks held in memory per instance.
 const MAX_MENTAL_MODEL_CACHE_SCOPES: usize = 128;
-
-/// Maximum serialized size of a durable pending-remote-erasure journal (1 MiB).
-const MAX_PENDING_REMOTE_ERASURE_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct PendingMentalModelDeletion {
-    bank_id: String,
-    mental_model_id: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PendingRemoteErasure {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delete_bank: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    documents: Vec<TrackedRemoteDocument>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    mental_models: Vec<PendingMentalModelDeletion>,
-}
-
-impl PendingRemoteErasure {
-    fn is_empty(&self) -> bool {
-        self.delete_bank.is_none() && self.documents.is_empty() && self.mental_models.is_empty()
-    }
-}
 
 /// Delivery mode for [`MemorySystem::retain_exchange`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -199,6 +175,7 @@ pub struct HindsightMemorySystem {
     trust_class: TrustClass,
     ensured_banks: Arc<Mutex<BTreeSet<String>>>,
     mental_model_cache: Arc<Mutex<BTreeMap<String, String>>>,
+    erasure_limits: ErasureManifestLimits,
 }
 
 impl fmt::Debug for HindsightMemorySystem {
@@ -260,7 +237,15 @@ impl HindsightMemorySystem {
             trust_class,
             ensured_banks: Arc::new(Mutex::new(BTreeSet::new())),
             mental_model_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            erasure_limits: ErasureManifestLimits::default(),
         })
+    }
+
+    /// Override the sharded remote-document erasure manifest limits (clamped strictly to the
+    /// crate-wide maximums) for testing or tighter per-scope retention caps.
+    pub fn with_erasure_manifest_limits(mut self, shard_entries: usize, max_shards: usize) -> Self {
+        self.erasure_limits = ErasureManifestLimits::normalized(shard_entries, max_shards);
+        self
     }
 
     /// Attach a custom [`Clock`] for deterministic timestamps, TTLs, and erasure tombstones.
@@ -447,6 +432,15 @@ impl HindsightMemorySystem {
         self.store.load_contribution_blob(scope, blob_ref)
     }
 
+    /// Return every tracked remote document (durable erasure manifest + acknowledged + pending)
+    /// associated with `scope`.
+    pub fn tracked_remote_documents(
+        &self,
+        scope: &ExecutionContextScope,
+    ) -> Result<Vec<TrackedRemoteDocument>, MemoryExtError> {
+        self.outbox().tracked_remote_documents(scope)
+    }
+
     /// Return the monotonic erasure timestamp for `scope` if hard-deleted via `delete_scope`.
     pub fn scope_erased_at_ms(
         &self,
@@ -457,6 +451,10 @@ impl HindsightMemorySystem {
 
     fn outbox(&self) -> HindsightOutbox<'_> {
         HindsightOutbox::new(&self.store, self.config.outbox, self.redactor.clone())
+            .with_erasure_manifest_limits(
+                self.erasure_limits.shard_entries,
+                self.erasure_limits.max_shards,
+            )
     }
 
     fn load_cached_mental_model(
@@ -525,90 +523,6 @@ impl HindsightMemorySystem {
             )));
         }
         Ok(())
-    }
-
-    fn load_pending_remote_erasure(
-        &self,
-        scope: &ExecutionContextScope,
-    ) -> Result<PendingRemoteErasure, MemoryExtError> {
-        let rel = pending_remote_erasure_path(scope);
-        let Some(bytes) = self
-            .store
-            .read_bounded(&rel, MAX_PENDING_REMOTE_ERASURE_BYTES)?
-        else {
-            return Ok(PendingRemoteErasure::default());
-        };
-        serde_json::from_slice(&bytes).map_err(|err| MemoryExtError::Serialization(err.to_string()))
-    }
-
-    fn save_or_clear_pending_remote_erasure(
-        &self,
-        scope: &ExecutionContextScope,
-        pending: &PendingRemoteErasure,
-    ) -> Result<(), MemoryExtError> {
-        let rel = pending_remote_erasure_path(scope);
-        if pending.is_empty() {
-            let _removed = self.store.overwrite_and_remove_file(&rel)?;
-            return Ok(());
-        }
-        let encoded = serde_json::to_vec(pending)
-            .map_err(|err| MemoryExtError::Serialization(err.to_string()))?;
-        self.store.write_private_atomic(&rel, &encoded)
-    }
-
-    fn prepare_pending_remote_erasure(
-        &self,
-        scope: &ExecutionContextScope,
-        target: &ResolvedBankTarget,
-    ) -> Result<PendingRemoteErasure, MemoryExtError> {
-        let mut pending = self.load_pending_remote_erasure(scope)?;
-        let had_pending = !pending.is_empty();
-        let has_local_scope_data = self
-            .store
-            .stat_entry(&format!("scopes/{}", scope_dir_key(scope)))?
-            .is_some();
-        let delete_whole_bank = self.config.bank_scope == BankScope::PerProject
-            && self.config.delete_per_project_bank_on_erase
-            && target.project_slug.is_some();
-
-        if delete_whole_bank {
-            if !had_pending || has_local_scope_data {
-                pending.delete_bank = Some(target.bank_id.clone());
-            }
-        } else {
-            let tracked_docs = self.outbox().tracked_remote_documents(scope)?;
-            let mut merged_docs: BTreeSet<TrackedRemoteDocument> =
-                pending.documents.into_iter().collect();
-            merged_docs.extend(tracked_docs);
-            pending.documents = merged_docs.into_iter().collect();
-
-            if (!had_pending || has_local_scope_data)
-                && self.config.bank_scope == BankScope::PerProjectTagged
-                && !target.retain_tags.is_empty()
-            {
-                let mut merged_models: BTreeSet<PendingMentalModelDeletion> =
-                    pending.mental_models.into_iter().collect();
-                for seed in self
-                    .mental_models
-                    .resolve_seeds(target, self.config.bank_scope)
-                {
-                    if !seed.tags.is_empty() {
-                        merged_models.insert(PendingMentalModelDeletion {
-                            bank_id: target.bank_id.clone(),
-                            mental_model_id: seed.id,
-                        });
-                    }
-                }
-                pending.mental_models = merged_models.into_iter().collect();
-            }
-        }
-
-        // Persist the pending remote erasure manifest BEFORE wiping local outbox state so any
-        // transient HTTP/network failure can be retried cleanly without orphaning remote docs.
-        if !pending.is_empty() {
-            self.save_or_clear_pending_remote_erasure(scope, &pending)?;
-        }
-        Ok(pending)
     }
 }
 
@@ -857,74 +771,6 @@ impl MemorySystem for HindsightMemorySystem {
     }
 
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
-        let now_ms = self.clock.now_unix_ms();
-        let target = self.resolve_bank_target(scope).map_err(SdkError::from)?;
-
-        // 1. Record monotonic erasure tombstone FIRST so late retains cannot resurrect data.
-        self.store
-            .record_scope_erasure(scope, now_ms)
-            .map_err(SdkError::from)?;
-
-        // 2. Durably snapshot all pending remote deletions (merged with any prior unfinished
-        //    remote erasure attempt) BEFORE wiping local outbox state so transient remote
-        //    failures remain 100% retryable without orphaning remote documents.
-        let mut pending = self
-            .prepare_pending_remote_erasure(scope, &target)
-            .map_err(SdkError::from)?;
-
-        // 3. Wipe in-memory caches and ALL local scope plaintext (outbox + contribution blobs).
-        self.clear_caches_for_scope(scope, &target.bank_id)
-            .map_err(SdkError::from)?;
-        let _erased_outbox = self.outbox().erase_scope(scope).map_err(SdkError::from)?;
-        let scope_dir = format!("scopes/{}", scope_dir_key(scope));
-        let _erased_files = self
-            .store
-            .erase_directory_tree(&scope_dir, 2_048)
-            .map_err(SdkError::from)?;
-
-        // 4. Execute remote DELETE calls via strictly DNS-pinned HindsightClient, checkpointing
-        //    remaining identifiers after every successful call until the manifest is empty.
-        if let Some(bank_id) = pending.delete_bank.clone() {
-            let _deleted = self
-                .client
-                .delete_bank(&bank_id)
-                .await
-                .map_err(SdkError::from)?;
-            pending.delete_bank = None;
-            pending.documents.retain(|doc| doc.bank_id != bank_id);
-            pending.mental_models.retain(|mm| mm.bank_id != bank_id);
-            self.save_or_clear_pending_remote_erasure(scope, &pending)
-                .map_err(SdkError::from)?;
-        }
-
-        while let Some(doc) = pending.documents.first().cloned() {
-            let _deleted = self
-                .client
-                .delete_document(&doc.bank_id, &doc.document_id)
-                .await
-                .map_err(SdkError::from)?;
-            pending.documents.remove(0);
-            self.save_or_clear_pending_remote_erasure(scope, &pending)
-                .map_err(SdkError::from)?;
-        }
-
-        while let Some(mm) = pending.mental_models.first().cloned() {
-            let _deleted = self
-                .client
-                .delete_mental_model(&mm.bank_id, &mm.mental_model_id)
-                .await
-                .map_err(SdkError::from)?;
-            pending.mental_models.remove(0);
-            self.save_or_clear_pending_remote_erasure(scope, &pending)
-                .map_err(SdkError::from)?;
-        }
-
-        self.save_or_clear_pending_remote_erasure(scope, &pending)
-            .map_err(SdkError::from)?;
-        Ok(())
+        self.execute_delete_scope(scope).await
     }
-}
-
-fn pending_remote_erasure_path(scope: &ExecutionContextScope) -> String {
-    format!("tombstones/{}.pending_erasure.json", scope_dir_key(scope))
 }
