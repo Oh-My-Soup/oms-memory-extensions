@@ -19,9 +19,9 @@ pub use client::{
     DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RETAIN_TIMEOUT_MS, HindsightClient, HindsightClientConfig,
     HindsightTimeouts, MAX_MENTAL_MODEL_PAGES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, MemoryItemInput,
     MentalModelDetail, MentalModelHistoryEntry, MentalModelListResponse, MentalModelMode,
-    MentalModelSummary, MentalModelTrigger, OperationResponse, PinnedHttpStreamBroker,
-    RecallBudget, RecallOptions, RecallResponse, RecallResult, ReflectOptions, ReflectResponse,
-    RetainBatchOptions, RetainResponse, UpdateMode,
+    MentalModelSummary, MentalModelTrigger, OperationResponse, RecallBudget, RecallOptions,
+    RecallResponse, RecallResult, ReflectOptions, ReflectResponse, RetainBatchOptions,
+    RetainResponse, UpdateMode,
 };
 pub use content::{
     DEFAULT_RECALL_MAX_QUERY_CHARS, DEFAULT_RECALL_PREAMBLE, ExtractedExchange, HindsightMessage,

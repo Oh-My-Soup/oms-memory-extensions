@@ -1,12 +1,11 @@
-//! Strictly DNS-pinned HTTP client for the Hindsight remote memory API.
+//! Strictly DNS-pinned, source-bounded HTTP client for the Hindsight remote memory API.
 //!
 //! Security invariants:
 //! - Every outbound HTTP request resolves and validates DNS via [`SsrfGuard`] and dispatches
-//!   exclusively through [`HttpCredentialBroker::execute_http_pinned`] with
+//!   exclusively through [`HttpCredentialBroker::execute_http_pinned_stream`] with
 //!   [`RedirectPolicy::DenyAll`].
-//! - Never falls back to unpinned [`HttpCredentialBroker::execute_http`]; fails closed with
-//!   [`MemoryExtError::PinningDenied`] if the attached broker does not support socket-address
-//!   pinning.
+//! - Construction fails closed when the attached broker does not support source-bounded pinned
+//!   streaming; requests never fall back to buffered or unpinned transport.
 //! - Credentials are referenced strictly by opaque [`oms_contracts::SecretHandleId`] (never raw
 //!   API tokens).
 //! - Outbound text fields and diagnostic error excerpts are redacted via [`MemoryRedactor`]
@@ -23,18 +22,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 use self::transport::PinnedTransport;
-pub use self::{
-    transport::PinnedHttpStreamBroker,
-    types::{
-        BankProfileResponse, CreateBankOptions, CreateMentalModelOptions,
-        DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RECALL_TIMEOUT_MS,
-        DEFAULT_REFLECT_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RETAIN_TIMEOUT_MS,
-        HindsightClientConfig, HindsightTimeouts, MAX_MENTAL_MODEL_PAGES, MAX_TIMEOUT_MS,
-        MIN_TIMEOUT_MS, MemoryItemInput, MentalModelDetail, MentalModelHistoryEntry,
-        MentalModelListResponse, MentalModelMode, MentalModelSummary, MentalModelTrigger,
-        OperationResponse, RecallBudget, RecallOptions, RecallResponse, RecallResult,
-        ReflectOptions, ReflectResponse, RetainBatchOptions, RetainResponse, UpdateMode,
-    },
+pub use self::types::{
+    BankProfileResponse, CreateBankOptions, CreateMentalModelOptions, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_RECALL_TIMEOUT_MS, DEFAULT_REFLECT_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_RETAIN_TIMEOUT_MS, HindsightClientConfig,
+    HindsightTimeouts, MAX_MENTAL_MODEL_PAGES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, MemoryItemInput,
+    MentalModelDetail, MentalModelHistoryEntry, MentalModelListResponse, MentalModelMode,
+    MentalModelSummary, MentalModelTrigger, OperationResponse, RecallBudget, RecallOptions,
+    RecallResponse, RecallResult, ReflectOptions, ReflectResponse, RetainBatchOptions,
+    RetainResponse, UpdateMode,
 };
 use crate::{
     error::MemoryExtError,
@@ -116,6 +112,9 @@ impl HindsightClient {
 
     /// Construct a validated [`HindsightClient`] with explicit SSRF guard, epoch provider, and
     /// pre-egress [`MemoryRedactor`].
+    ///
+    /// Fails before any DNS or network I/O if `broker` does not advertise source-bounded pinned
+    /// streaming support.
     pub fn with_guard(
         config: HindsightClientConfig,
         broker: Arc<dyn HttpCredentialBroker>,
@@ -123,63 +122,8 @@ impl HindsightClient {
         epochs: Arc<dyn EpochProvider>,
         redactor: MemoryRedactor,
     ) -> Result<Self, MemoryExtError> {
-        Self::build_with_transport(
-            config,
-            PinnedTransport::Buffered(broker),
-            ssrf_guard,
-            epochs,
-            redactor,
-        )
-    }
-
-    /// Construct a validated [`HindsightClient`] backed by a streaming DNS-pinned broker that
-    /// enforces `max_response_bytes` while reading chunks BEFORE buffering upstream bodies.
-    pub fn new_streaming(
-        config: HindsightClientConfig,
-        broker: Arc<dyn PinnedHttpStreamBroker>,
-    ) -> Result<Self, MemoryExtError> {
-        let guard = SsrfGuard::new(config.ssrf_policy);
-        Self::with_streaming_guard(
-            config,
-            broker,
-            guard,
-            Arc::new(StaticEpochProvider::default()),
-            MemoryRedactor::default(),
-        )
-    }
-
-    /// Construct a validated streaming [`HindsightClient`] with an explicit [`DnsResolver`].
-    pub fn with_streaming_dns_resolver(
-        config: HindsightClientConfig,
-        broker: Arc<dyn PinnedHttpStreamBroker>,
-        resolver: Arc<dyn DnsResolver>,
-    ) -> Result<Self, MemoryExtError> {
-        let guard = SsrfGuard::with_resolver(config.ssrf_policy, resolver);
-        Self::with_streaming_guard(
-            config,
-            broker,
-            guard,
-            Arc::new(StaticEpochProvider::default()),
-            MemoryRedactor::default(),
-        )
-    }
-
-    /// Construct a validated streaming [`HindsightClient`] with explicit SSRF guard, epoch
-    /// provider, and pre-egress [`MemoryRedactor`].
-    pub fn with_streaming_guard(
-        config: HindsightClientConfig,
-        broker: Arc<dyn PinnedHttpStreamBroker>,
-        ssrf_guard: SsrfGuard,
-        epochs: Arc<dyn EpochProvider>,
-        redactor: MemoryRedactor,
-    ) -> Result<Self, MemoryExtError> {
-        Self::build_with_transport(
-            config,
-            PinnedTransport::Streaming(broker),
-            ssrf_guard,
-            epochs,
-            redactor,
-        )
+        let transport = PinnedTransport::new(broker, &redactor)?;
+        Self::build_with_transport(config, transport, ssrf_guard, epochs, redactor)
     }
 
     fn build_with_transport(
@@ -677,10 +621,12 @@ impl HindsightClient {
         parse_json_or_empty(&bytes, operation, &self.redactor).map(Some)
     }
 
-    /// Core DNS-pinned HTTP dispatch.
+    /// Core source-bounded DNS-pinned HTTP dispatch.
     ///
-    /// Strictly invokes [`HttpCredentialBroker::execute_http_pinned`] with
-    /// [`RedirectPolicy::DenyAll`] and NEVER falls back to [`HttpCredentialBroker::execute_http`].
+    /// Strictly invokes [`HttpCredentialBroker::execute_http_pinned_stream`] with
+    /// [`RedirectPolicy::DenyAll`] and NEVER falls back to buffered
+    /// [`HttpCredentialBroker::execute_http_pinned`] or unpinned
+    /// [`HttpCredentialBroker::execute_http`].
     async fn send_pinned<B: Serialize + Sync>(
         &self,
         spec: &PinnedRequestSpec<'_>,

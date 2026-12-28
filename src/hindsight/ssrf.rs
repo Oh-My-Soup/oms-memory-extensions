@@ -1,7 +1,7 @@
 //! Fail-closed URL and DNS SSRF guard with socket-address pinning for [`super::HindsightClient`].
 //!
 //! Validates scheme, authority, hostname, and every resolved IP address BEFORE dispatching any
-//! outbound HTTP request through [`oms_sdk::HttpCredentialBroker::execute_http_pinned`].
+//! outbound HTTP request through [`oms_sdk::HttpCredentialBroker::execute_http_pinned_stream`].
 //! Blocks loopback, RFC 1918 private networks, link-local / cloud metadata (`169.254.0.0/16`,
 //! `fe80::/10`), CGNAT (`100.64.0.0/10`), unspecified, multicast, documentation/reserved ranges,
 //! and IPv4-mapped / IPv4-translated / NAT64 / 6to4 / Teredo IPv6 bypass encodings.

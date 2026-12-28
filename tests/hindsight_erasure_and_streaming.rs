@@ -22,20 +22,44 @@ use oms_memory_extensions::{
     hindsight::{
         BankScope, DnsResolver, HindsightClient, HindsightClientConfig, HindsightMemoryConfig,
         HindsightMemorySystem, HindsightOutbox, MAX_ACKNOWLEDGED_RECORDS_PER_SCOPE,
-        MentalModelsPolicy, OutboxEvent, PinnedHttpStreamBroker, RecallOptions, RetainDeliveryMode,
-        StaticDnsResolver,
+        MentalModelsPolicy, OutboxEvent, RecallOptions, RetainDeliveryMode, StaticDnsResolver,
     },
     scope_dir_key,
 };
-use oms_sdk::{FixedClock, HttpBrokerStreamResponse, HttpCredentialBroker, MemorySystem, SdkError};
+use oms_sdk::{
+    FixedClock, HttpCredentialBroker, MemorySystem, PinnedHttpResponseHead,
+    PinnedHttpResponseStream, SdkError,
+};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
 
 fn public_dns_resolver() -> Arc<dyn DnsResolver> {
     Arc::new(StaticDnsResolver::new().with_record(
         "hindsight.example.com",
         vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
     ))
+}
+
+fn stream_response(
+    response: HttpBrokerResponse,
+    max_response_bytes: usize,
+) -> PinnedHttpResponseStream {
+    let head = PinnedHttpResponseHead {
+        status: response.status,
+        headers: response.headers,
+        final_url: response.final_url,
+        redirect_count: response.redirect_count,
+    };
+    let (mut writer, stream) = PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+    tokio::spawn(async move {
+        if writer
+            .send_chunk(&response.body)
+            .await
+            .is_ok_and(|accepted| accepted)
+        {
+            let _finished = writer.finish().await;
+        }
+    });
+    stream
 }
 
 fn project_scope(seed: &[u8], label: &str) -> ExecutionContextScope {
@@ -195,6 +219,20 @@ impl HttpCredentialBroker for ErasureTrackingPinnedBroker {
             final_url: req.url,
             redirect_count: 0,
         })
+    }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
+        let response = self.execute_http_pinned(req, pinned_addrs).await?;
+        Ok(stream_response(response, max_response_bytes))
     }
 }
 
@@ -678,7 +716,7 @@ enum ScriptedStreamAction {
 
 struct ScriptedPinnedStreamBroker {
     actions: Mutex<VecDeque<ScriptedStreamAction>>,
-    recorded_reqs: Mutex<Vec<(HttpBrokerRequest, Vec<SocketAddr>)>>,
+    recorded_reqs: Mutex<Vec<(HttpBrokerRequest, Vec<SocketAddr>, usize)>>,
 }
 
 impl ScriptedPinnedStreamBroker {
@@ -689,23 +727,33 @@ impl ScriptedPinnedStreamBroker {
         }
     }
 
-    fn calls(&self) -> Vec<(HttpBrokerRequest, Vec<SocketAddr>)> {
+    fn calls(&self) -> Vec<(HttpBrokerRequest, Vec<SocketAddr>, usize)> {
         self.recorded_reqs.lock().expect("lock reqs").clone()
     }
 }
 
 #[async_trait]
-impl PinnedHttpStreamBroker for ScriptedPinnedStreamBroker {
+impl HttpCredentialBroker for ScriptedPinnedStreamBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("unpinned call forbidden".to_owned()))
+    }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
     async fn execute_http_pinned_stream(
         &self,
         req: HttpBrokerRequest,
         pinned_addrs: &[SocketAddr],
-    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
         let final_url = req.url.clone();
-        self.recorded_reqs
-            .lock()
-            .expect("lock reqs")
-            .push((req, pinned_addrs.to_vec()));
+        self.recorded_reqs.lock().expect("lock reqs").push((
+            req,
+            pinned_addrs.to_vec(),
+            max_response_bytes,
+        ));
 
         let action = self
             .actions
@@ -723,23 +771,27 @@ impl PinnedHttpStreamBroker for ScriptedPinnedStreamBroker {
                 chunk_bytes,
                 sent_chunks,
             } => {
-                let (tx, rx) = mpsc::channel(1);
-                tokio::spawn(async move {
-                    for _ in 0..chunk_count {
-                        let payload = vec![b'x'; chunk_bytes];
-                        if tx.send(Ok(payload)).await.is_err() {
-                            break;
-                        }
-                        sent_chunks.fetch_add(1, Ordering::SeqCst);
-                    }
-                });
-                Ok(HttpBrokerStreamResponse {
+                let head = PinnedHttpResponseHead {
                     status,
                     headers,
                     final_url,
                     redirect_count,
-                    chunks: rx,
-                })
+                };
+                let (mut writer, stream) =
+                    PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+                tokio::spawn(async move {
+                    for _ in 0..chunk_count {
+                        let payload = vec![b'x'; chunk_bytes];
+                        match writer.send_chunk(&payload).await {
+                            Ok(true) => {
+                                sent_chunks.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(false) | Err(_) => return,
+                        }
+                    }
+                    let _finished = writer.finish().await;
+                });
+                Ok(stream)
             }
             ScriptedStreamAction::Chunks {
                 status,
@@ -747,47 +799,32 @@ impl PinnedHttpStreamBroker for ScriptedPinnedStreamBroker {
                 redirect_count,
                 chunks,
             } => {
-                let (tx, rx) = mpsc::channel(chunks.len().max(1));
-                tokio::spawn(async move {
-                    for chunk in chunks {
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                Ok(HttpBrokerStreamResponse {
+                let head = PinnedHttpResponseHead {
                     status,
                     headers,
                     final_url,
                     redirect_count,
-                    chunks: rx,
-                })
+                };
+                let (mut writer, stream) = PinnedHttpResponseStream::channel(
+                    head,
+                    max_response_bytes,
+                    chunks.len().max(1),
+                );
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        if !writer
+                            .send_chunk(&chunk)
+                            .await
+                            .is_ok_and(|accepted| accepted)
+                        {
+                            return;
+                        }
+                    }
+                    let _finished = writer.finish().await;
+                });
+                Ok(stream)
             }
         }
-    }
-}
-
-struct OversizedBufferedPinnedBroker {
-    responses: Mutex<VecDeque<HttpBrokerResponse>>,
-}
-
-#[async_trait]
-impl HttpCredentialBroker for OversizedBufferedPinnedBroker {
-    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
-        Err(SdkError::Internal("unpinned call forbidden".to_owned()))
-    }
-
-    async fn execute_http_pinned(
-        &self,
-        _req: HttpBrokerRequest,
-        _pinned_addrs: &[SocketAddr],
-    ) -> Result<HttpBrokerResponse, SdkError> {
-        Ok(self
-            .responses
-            .lock()
-            .expect("lock responses")
-            .pop_front()
-            .expect("scripted buffered response"))
     }
 }
 
@@ -845,12 +882,9 @@ async fn hindsight_client_aborts_oversized_pinned_stream_before_buffering_unboun
 
     let mut cfg = HindsightClientConfig::new("https://hindsight.example.com");
     cfg.max_response_bytes = 2_048;
-    let client = HindsightClient::with_streaming_dns_resolver(
-        cfg.clone(),
-        stream_broker.clone(),
-        public_dns_resolver(),
-    )
-    .expect("build streaming client");
+    let client =
+        HindsightClient::with_dns_resolver(cfg, stream_broker.clone(), public_dns_resolver())
+            .expect("build source-bounded streaming client");
 
     // 1. Mid-stream cap breach aborts BEFORE reading/buffering chunks 5..64.
     let err = client
@@ -905,44 +939,9 @@ async fn hindsight_client_aborts_oversized_pinned_stream_before_buffering_unboun
         IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
         443,
     )];
-    for (req, addrs) in calls {
+    for (req, addrs, source_limit) in calls {
         assert_eq!(req.redirect_policy, RedirectPolicy::DenyAll);
         assert_eq!(addrs, expected_pinned);
+        assert_eq!(source_limit, 2_048);
     }
-
-    // 5. Defense-in-depth on buffered HttpCredentialBroker::execute_http_pinned: both oversized
-    //    Content-Length and oversized raw body without Content-Length fail closed.
-    let buffered_broker = Arc::new(OversizedBufferedPinnedBroker {
-        responses: Mutex::new(VecDeque::from([
-            HttpBrokerResponse {
-                status: 200,
-                headers: BTreeMap::from([("content-length".to_owned(), "4096".to_owned())]),
-                body: b"{}".to_vec(),
-                final_url: "https://hindsight.example.com".to_owned(),
-                redirect_count: 0,
-            },
-            HttpBrokerResponse {
-                status: 200,
-                headers: BTreeMap::new(),
-                body: vec![b'z'; 2_049],
-                final_url: "https://hindsight.example.com".to_owned(),
-                redirect_count: 0,
-            },
-        ])),
-    });
-    let buffered_client =
-        HindsightClient::with_dns_resolver(cfg, buffered_broker, public_dns_resolver())
-            .expect("build buffered client");
-    assert!(matches!(
-        buffered_client
-            .recall("oms", "buffered header cap", &RecallOptions::default())
-            .await,
-        Err(MemoryExtError::CapacityExceeded(_))
-    ));
-    assert!(matches!(
-        buffered_client
-            .recall("oms", "buffered body cap", &RecallOptions::default())
-            .await,
-        Err(MemoryExtError::CapacityExceeded(_))
-    ));
 }
