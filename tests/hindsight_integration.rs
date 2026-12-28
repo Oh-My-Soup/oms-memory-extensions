@@ -400,22 +400,60 @@ async fn hindsight_client_enforces_redirect_policy_deny_all_and_rejects_3xx_resp
 
 #[test]
 fn hindsight_client_rejects_embedded_userinfo_insecure_http_and_non_http_schemes() {
-    let broker = Arc::new(UnpinnedOnlyBroker::new());
-    for bad_url in [
-        "https://user:pass@hindsight.example.com",
-        "http://hindsight.example.com",
-        "file:///etc/passwd",
-        "ftp://hindsight.example.com",
-        "https://169.254.169.254/latest/meta-data",
-        "https://metadata.google.internal",
-        "https://hindsight.example.com?token=leak",
+    let broker = Arc::new(ScriptedPinnedBroker::with_responses(Vec::new()));
+    for (bad_url, expected_kind) in [
+        (
+            "https://user:pass@hindsight.example.com",
+            SsrfViolationKind::EmbeddedUserinfo,
+        ),
+        (
+            "http://hindsight.example.com",
+            SsrfViolationKind::DisallowedScheme,
+        ),
+        ("file:///etc/passwd", SsrfViolationKind::DisallowedScheme),
+        (
+            "ftp://hindsight.example.com",
+            SsrfViolationKind::DisallowedScheme,
+        ),
+        (
+            "https://169.254.169.254/latest/meta-data",
+            SsrfViolationKind::LinkLocalOrMetadata,
+        ),
+        (
+            "https://metadata.google.internal",
+            SsrfViolationKind::BlockedHostname,
+        ),
     ] {
         let cfg = HindsightClientConfig::new(bad_url).with_ssrf_policy(SsrfPolicy::strict());
-        assert!(
-            HindsightClient::with_dns_resolver(cfg, broker.clone(), public_dns_resolver()).is_err(),
-            "expected fail-closed rejection for `{bad_url}`"
-        );
+        let error = HindsightClient::with_dns_resolver(cfg, broker.clone(), public_dns_resolver())
+            .expect_err("URL must be rejected by SSRF validation");
+        match error {
+            MemoryExtError::SsrfBlocked { kind, .. } => assert_eq!(kind, expected_kind),
+            other => panic!("expected SsrfBlocked({expected_kind:?}), got {other:?}"),
+        }
     }
+
+    let query_error = HindsightClient::with_dns_resolver(
+        HindsightClientConfig::new("https://hindsight.example.com?token=leak")
+            .with_ssrf_policy(SsrfPolicy::strict()),
+        broker.clone(),
+        public_dns_resolver(),
+    )
+    .expect_err("secret query material must be rejected");
+    assert!(
+        matches!(query_error, MemoryExtError::InvalidArgument(_)),
+        "expected InvalidArgument, got {query_error:?}"
+    );
+
+    HindsightClient::with_dns_resolver(
+        HindsightClientConfig::new("https://hindsight.example.com")
+            .with_ssrf_policy(SsrfPolicy::strict()),
+        broker.clone(),
+        public_dns_resolver(),
+    )
+    .expect("valid HTTPS control must construct");
+    assert!(broker.calls().is_empty());
+    assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
