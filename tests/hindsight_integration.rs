@@ -24,11 +24,14 @@ use oms_memory_extensions::{
         BankScope, DnsResolver, HindsightClient, HindsightClientConfig, HindsightMemoryConfig,
         HindsightMemorySystem, MentalModelManager, MentalModelSummary, MentalModelsPolicy,
         OutboxConfig, RecallBudget, RecallMode, RecallOptions, RecallTagsMatch, RetainDeliveryMode,
-        SsrfPolicy, StaticDnsResolver, builtin_mental_model_seeds, extract_exchange_payload,
-        strip_memory_tags,
+        SsrfGuard, SsrfPolicy, StaticDnsResolver, builtin_mental_model_seeds,
+        extract_exchange_payload, strip_memory_tags,
     },
 };
-use oms_sdk::{FixedClock, HttpCredentialBroker, MemorySystem, SdkError};
+use oms_sdk::{
+    FixedClock, HttpCredentialBroker, MemorySystem, PinnedHttpResponseHead,
+    PinnedHttpResponseStream, SdkError, StaticEpochProvider,
+};
 use tempfile::TempDir;
 
 /// Broker implementing ONLY unpinned `execute_http` (inheriting default fail-closed
@@ -57,6 +60,29 @@ impl HttpCredentialBroker for UnpinnedOnlyBroker {
             redirect_count: 0,
         })
     }
+}
+
+fn stream_response(
+    response: HttpBrokerResponse,
+    max_response_bytes: usize,
+) -> PinnedHttpResponseStream {
+    let head = PinnedHttpResponseHead {
+        status: response.status,
+        headers: response.headers,
+        final_url: response.final_url,
+        redirect_count: response.redirect_count,
+    };
+    let (mut writer, stream) = PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+    tokio::spawn(async move {
+        if writer
+            .send_chunk(&response.body)
+            .await
+            .is_ok_and(|accepted| accepted)
+        {
+            let _finished = writer.finish().await;
+        }
+    });
+    stream
 }
 
 /// Recorded pinned HTTP call inspected by tests.
@@ -135,6 +161,20 @@ impl HttpCredentialBroker for ScriptedPinnedBroker {
             .pop_front()
             .unwrap_or_else(|| Self::ok_json("{}")))
     }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
+        let response = self.execute_http_pinned(req, pinned_addrs).await?;
+        Ok(stream_response(response, max_response_bytes))
+    }
 }
 
 /// DNS resolver returning a scripted sequence of IP sets to simulate live DNS rebinding.
@@ -206,24 +246,49 @@ fn project_scope(seed: &[u8], label: &str) -> ExecutionContextScope {
     }
 }
 
-#[tokio::test]
-async fn hindsight_client_fails_closed_when_broker_does_not_support_dns_pinning() {
+#[derive(Debug, Default)]
+struct CountingDnsResolver {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl DnsResolver for CountingDnsResolver {
+    async fn resolve(&self, _host: &str, port: u16) -> Result<Vec<SocketAddr>, MemoryExtError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            port,
+        )])
+    }
+}
+
+#[test]
+fn hindsight_default_constructors_reject_non_streaming_brokers_before_dns_or_io() {
     let broker = Arc::new(UnpinnedOnlyBroker::new());
     let config = HindsightClientConfig::new("https://hindsight.example.com")
         .with_secret_handle(SecretHandleId::new("secret:hindsight-api").expect("handle"));
-    let client = HindsightClient::with_dns_resolver(config, broker.clone(), public_dns_resolver())
-        .expect("build client");
+    let resolver = Arc::new(CountingDnsResolver::default());
 
-    let err = client
-        .recall("oms", "architecture preferences", &RecallOptions::default())
-        .await
-        .expect_err("unpinned broker must fail closed");
-    assert!(matches!(err, MemoryExtError::PinningDenied(_)));
-    assert_eq!(
-        broker.unpinned_calls.load(Ordering::SeqCst),
-        0,
-        "HindsightClient must never fall back to unpinned execute_http"
-    );
+    let new_error = HindsightClient::new(config.clone(), broker.clone()).unwrap_err();
+    assert!(matches!(new_error, MemoryExtError::PinningDenied(_)));
+
+    let resolver_error =
+        HindsightClient::with_dns_resolver(config.clone(), broker.clone(), resolver.clone())
+            .unwrap_err();
+    assert!(matches!(resolver_error, MemoryExtError::PinningDenied(_)));
+
+    let guard = SsrfGuard::with_resolver(config.ssrf_policy, resolver.clone());
+    let guard_error = HindsightClient::with_guard(
+        config,
+        broker.clone(),
+        guard,
+        Arc::new(StaticEpochProvider::default()),
+        MemoryRedactor::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(guard_error, MemoryExtError::PinningDenied(_)));
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -335,22 +400,60 @@ async fn hindsight_client_enforces_redirect_policy_deny_all_and_rejects_3xx_resp
 
 #[test]
 fn hindsight_client_rejects_embedded_userinfo_insecure_http_and_non_http_schemes() {
-    let broker = Arc::new(UnpinnedOnlyBroker::new());
-    for bad_url in [
-        "https://user:pass@hindsight.example.com",
-        "http://hindsight.example.com",
-        "file:///etc/passwd",
-        "ftp://hindsight.example.com",
-        "https://169.254.169.254/latest/meta-data",
-        "https://metadata.google.internal",
-        "https://hindsight.example.com?token=leak",
+    let broker = Arc::new(ScriptedPinnedBroker::with_responses(Vec::new()));
+    for (bad_url, expected_kind) in [
+        (
+            "https://user:pass@hindsight.example.com",
+            SsrfViolationKind::EmbeddedUserinfo,
+        ),
+        (
+            "http://hindsight.example.com",
+            SsrfViolationKind::DisallowedScheme,
+        ),
+        ("file:///etc/passwd", SsrfViolationKind::DisallowedScheme),
+        (
+            "ftp://hindsight.example.com",
+            SsrfViolationKind::DisallowedScheme,
+        ),
+        (
+            "https://169.254.169.254/latest/meta-data",
+            SsrfViolationKind::LinkLocalOrMetadata,
+        ),
+        (
+            "https://metadata.google.internal",
+            SsrfViolationKind::BlockedHostname,
+        ),
     ] {
         let cfg = HindsightClientConfig::new(bad_url).with_ssrf_policy(SsrfPolicy::strict());
-        assert!(
-            HindsightClient::with_dns_resolver(cfg, broker.clone(), public_dns_resolver()).is_err(),
-            "expected fail-closed rejection for `{bad_url}`"
-        );
+        let error = HindsightClient::with_dns_resolver(cfg, broker.clone(), public_dns_resolver())
+            .expect_err("URL must be rejected by SSRF validation");
+        match error {
+            MemoryExtError::SsrfBlocked { kind, .. } => assert_eq!(kind, expected_kind),
+            other => panic!("expected SsrfBlocked({expected_kind:?}), got {other:?}"),
+        }
     }
+
+    let query_error = HindsightClient::with_dns_resolver(
+        HindsightClientConfig::new("https://hindsight.example.com?token=leak")
+            .with_ssrf_policy(SsrfPolicy::strict()),
+        broker.clone(),
+        public_dns_resolver(),
+    )
+    .expect_err("secret query material must be rejected");
+    assert!(
+        matches!(query_error, MemoryExtError::InvalidArgument(_)),
+        "expected InvalidArgument, got {query_error:?}"
+    );
+
+    HindsightClient::with_dns_resolver(
+        HindsightClientConfig::new("https://hindsight.example.com")
+            .with_ssrf_policy(SsrfPolicy::strict()),
+        broker.clone(),
+        public_dns_resolver(),
+    )
+    .expect("valid HTTPS control must construct");
+    assert!(broker.calls().is_empty());
+    assert_eq!(broker.unpinned_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -573,7 +676,7 @@ async fn hindsight_outbox_deduplicates_idempotently_preserves_order_and_quaranti
 fn hindsight_outbox_enforces_bounded_event_and_byte_caps() {
     let dir = TempDir::new().expect("tempdir");
     let scope = project_scope(b"cap-repo", "/repos/cap");
-    let broker = Arc::new(UnpinnedOnlyBroker::new());
+    let broker = Arc::new(ScriptedPinnedBroker::with_responses(Vec::new()));
     let client = HindsightClient::with_dns_resolver(
         HindsightClientConfig::new("https://hindsight.example.com"),
         broker,

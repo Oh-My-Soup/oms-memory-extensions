@@ -6,7 +6,8 @@
 //!   (curated mental models) and [`PromptRegion::TurnLocalRecall`] (per-turn recall), NEVER
 //!   targeting [`PromptRegion::SystemInstructions`] or [`PromptRegion::ToolDefs`].
 //! - Redacts secrets via `oms-redaction-kernel` before outbox persistence and HTTP egress.
-//! - Uses strictly DNS-pinned [`HindsightClient`] (`execute_http_pinned` + `RedirectPolicy::DenyAll`).
+//! - Uses source-bounded, strictly DNS-pinned [`HindsightClient`] (`execute_http_pinned_stream` +
+//!   `RedirectPolicy::DenyAll`).
 //! - Enforces idempotent outbox retention and hard `delete_scope` erasure (local + remote).
 
 mod erasure;

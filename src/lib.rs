@@ -19,8 +19,8 @@
 //! - Secret redaction via `oms-redaction-kernel` is enforced before local persistence and HTTP
 //!   egress.
 //! - Every outbound Hindsight HTTP request pins validated DNS socket addresses through
-//!   [`oms_sdk::HttpCredentialBroker::execute_http_pinned`] with
-//!   [`oms_contracts::RedirectPolicy::DenyAll`] and fails closed if pinning is unavailable.
+//!   source-bounded [`oms_sdk::HttpCredentialBroker::execute_http_pinned_stream`] with
+//!   [`oms_contracts::RedirectPolicy::DenyAll`] and fails closed during construction if unavailable.
 
 #![forbid(unsafe_code)]
 #![warn(clippy::arithmetic_side_effects)]
